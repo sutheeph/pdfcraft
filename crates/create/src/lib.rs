@@ -6,6 +6,7 @@ use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream, serialize}
 
 mod extract;
 mod text_font;
+mod thai_text;
 mod upright_image;
 #[cfg(test)]
 use craft_image_codecs::jp2_probe::JP2_SIGNATURE;
@@ -17,8 +18,9 @@ mod office;
 #[cfg(not(target_arch = "wasm32"))]
 pub use office::libreoffice;
 pub use office::{OFFICE_EXTENSIONS, is_office, office_to_pdf};
-use pdfcraft_fonts::wrap_with;
+use pdfcraft_fonts::shaped_text::{is_thai, thai_refusal};
 use text_font::TextFont;
+use thai_text::ThaiText;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CreateError {
@@ -849,19 +851,30 @@ fn turkish_code_page(bytes: &[u8]) -> bool {
 
 /// Plain text set in Helvetica on pages of `page` size with 1-inch margins. Text Helvetica can't
 /// draw (outside Western European) is set in the bundled Inter face instead, whole, when Inter
-/// draws all of it (Latin, Greek and Cyrillic letters); anything else is refused with
+/// draws all of it (Latin, Greek and Cyrillic letters). Thai is drawn from the bundled Thai face
+/// beside either, where this build has one; anything else is refused with
 /// [`CreateError::Invalid`] naming the line and the first character neither face draws. Text
 /// PdfCraft generates goes through [`from_text_escaped`] instead.
 pub fn from_text(title: &str, text: &str, page: (f64, f64), font_size: f64) -> Result<Document, CreateError> {
+    if let Some(why) = thai_refusal(text) {
+        return Err(CreateError::Invalid(why));
+    }
+    // The Thai face draws the Thai; the rest decides the font.
+    let rest = &without_thai(text);
     // Helvetica in WinAnsiEncoding draws it: set as it always was.
-    if first_undrawable_line(text).is_none() {
+    if first_undrawable_line(rest).is_none() {
         return set_text(title, text, page, font_size, false);
     }
     // Otherwise the bundled face, or a refusal with where it is, never `?`.
-    if let Some((line, c)) = text_font::first_missing(text) {
+    if let Some((line, c)) = text_font::first_missing(rest) {
         return Err(CreateError::Invalid(text_font::undrawable_message(line, c)));
     }
     set_text(title, &text.chars().map(text_font::drawn_as).collect::<String>(), page, font_size, true)
+}
+
+/// `text` without its Thai letters, on the same lines.
+fn without_thai(text: &str) -> String {
+    text.chars().filter(|c| !is_thai(*c)).collect()
 }
 
 /// The line (1-based) and character of the first one Helvetica can't draw. Line breaks, tabs and
@@ -875,19 +888,22 @@ fn first_undrawable_line(text: &str) -> Option<(usize, char)> {
 pub const ESCAPED_NOTE: &str = "Characters Helvetica can't draw are written as [U+XXXX] code points.";
 
 /// [`from_text`] for text PdfCraft generates from documents (a comment summary, a compare
-/// report), which may quote any language. Text the bundled Inter face draws all of is set as
-/// [`from_text`] sets it, nothing escaped. Otherwise each character Helvetica can't draw is
+/// report), which may quote any language. Text [`from_text`] draws all of is set as it sets it,
+/// nothing escaped. Otherwise each character neither Helvetica nor the Thai face can draw is
 /// written as `[U+XXXX]` instead of being refused or set as `?`, so nothing is lost, and the first
 /// line says so ([`ESCAPED_NOTE`]). Returns the document and how many characters were written
 /// that way.
 pub fn from_text_escaped(title: &str, text: &str, page: (f64, f64), font_size: f64) -> Result<(Document, usize), CreateError> {
-    if first_undrawable_line(text).is_some() && text_font::first_missing(text).is_none() {
+    let thai_drawn = thai_refusal(text).is_none();
+    let rest = &without_thai(text);
+    if thai_drawn && first_undrawable_line(rest).is_some() && text_font::first_missing(rest).is_none() {
         return Ok((set_text(title, &text.chars().map(text_font::drawn_as).collect::<String>(), page, font_size, true)?, 0));
     }
     let mut escaped = 0usize;
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if matches!(c, '\n' | '\r' | '\u{c}') || pdfcraft_fonts::first_undrawable(c.encode_utf8(&mut [0; 4])).is_none() {
+        if matches!(c, '\n' | '\r' | '\u{c}') || (thai_drawn && is_thai(c)) || pdfcraft_fonts::first_undrawable(c.encode_utf8(&mut [0; 4])).is_none()
+        {
             out.push(c);
         } else {
             escaped = escaped.saturating_add(1);
@@ -901,12 +917,12 @@ pub fn from_text_escaped(title: &str, text: &str, page: (f64, f64), font_size: f
     Ok((set_text(title, &out, page, font_size, false)?, escaped))
 }
 
-/// `text` set on pages of `page` size, in Helvetica or, with `inter`, the bundled Inter face.
+/// `text` set on pages of `page` size, in Helvetica or, with `inter`, the bundled Inter face,
+/// its Thai in the Thai face.
 fn set_text(title: &str, text: &str, page: (f64, f64), font_size: f64, inter: bool) -> Result<Document, CreateError> {
     let size = if font_size.is_finite() && font_size > 0.0 { font_size.clamp(4.0, 72.0) } else { 11.0 };
     let (w, h) = page;
     let margin = 72.0;
-    let line_h = size * 1.25;
     let width = (w - 2.0 * margin).max(36.0);
     let mut doc = Document::new_empty();
     let font = if inter { TextFont::inter(&mut doc)? } else { TextFont::helvetica(&mut doc) };
@@ -914,8 +930,11 @@ fn set_text(title: &str, text: &str, page: (f64, f64), font_size: f64, inter: bo
         .replace("\r\n", "\n")
         .replace('\t', "    ")
         .split('\u{c}')
-        .flat_map(|p| wrap_with(p, size, width, |s, size| font.width(s, size)).into_iter().chain(std::iter::once("\u{c}".to_string())))
+        .flat_map(|p| thai_text::wrap(p, size, width, &font).into_iter().chain(std::iter::once("\u{c}".to_string())))
         .collect();
+    let thai = ThaiText::new(&mut doc, &lines)?;
+    // Thai with stacked marks needs more than the usual leading, or they run into the line above.
+    let line_h = size * thai.as_ref().map_or(1.25, |t| t.reach.max(1.25));
     let per_page = (((h - 2.0 * margin) / line_h).floor() as usize).max(1);
     let mut tree = Pages::of(&doc)?;
     let mut page_lines: Vec<Vec<String>> = vec![Vec::new()];
@@ -931,13 +950,19 @@ fn set_text(title: &str, text: &str, page: (f64, f64), font_size: f64, inter: bo
         }
     }
     for lines in page_lines {
-        let mut c = format!("BT /F1 {size} Tf {line_h:.3} TL {margin} {:.3} Td\n", h - margin - size).into_bytes();
-        for l in lines {
-            c.extend(font.show(&l)?);
-            c.extend_from_slice(b" Tj T*\n");
-        }
-        c.extend_from_slice(b"ET\n");
+        let mut c;
         let mut fonts = Dict::new();
+        if let Some(thai) = &thai {
+            c = thai.page(&lines, &font, size, line_h, (margin, h - margin - size))?;
+            fonts = thai.fonts.clone();
+        } else {
+            c = format!("BT /F1 {size} Tf {line_h:.3} TL {margin} {:.3} Td\n", h - margin - size).into_bytes();
+            for l in lines {
+                c.extend(font.show(&l)?);
+                c.extend_from_slice(b" Tj T*\n");
+            }
+            c.extend_from_slice(b"ET\n");
+        }
         fonts.set(b"F1".to_vec(), Object::Ref(font.font()));
         let mut res = Dict::new();
         res.set(b"Font".to_vec(), Object::Dict(fonts));

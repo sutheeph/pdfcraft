@@ -6792,6 +6792,7 @@ dependencies = [
  "encoding_rs",
  "hayro-ccitt",
  "hayro-syntax",
+ "icu_segmenter",
  "image",
  "pdfcraft-cos",
  "pdfcraft-filters",

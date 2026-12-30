@@ -14357,6 +14357,37 @@ fn thai_text_through_tools_saves_reopens_extracts_and_renders() {
     assert!(page_text(&mut a, reopened)[0].contains("แก้ไข น้ำ"));
 }
 
+/// Thai in a PDF made from text, alone or beside other scripts, spaced or not, is page text, read
+/// back and found as typed after a save, and renders. A build without a Thai face refuses it,
+/// saying what to do.
+#[test]
+fn thai_in_created_text_is_drawn_and_found() {
+    let dir = workdir("thai-created");
+    let mut a = auto(&dir);
+    let western = ["สวัสดี ผู้ใช้", "ชื่อ: บุญฤทธิ์ น้ำ ผู้ใช้ Hello", "ไฟล์PDFของผู้ใช้", "ราคา1,500บาท", "๑๒๓ABC๔๕๖"];
+    let other = ["Привет สวัสดี Русский", "ภาษา Ελληνικά และไทย"];
+    if pdfcraft_fonts::document_thai_font().is_none() {
+        let err = a.call("doc_create", &json!({"from": "text", "text": western[0]})).unwrap_err().to_string();
+        assert!(err.contains("CRAFT_FONTS_DIR"), "{err}");
+        return;
+    }
+    // Beside Helvetica, and beside Inter.
+    for (name, lines) in [("western.pdf", western.to_vec()), ("other.pdf", [western.as_slice(), other.as_slice()].concat())] {
+        let doc = ok(&mut a, "doc_create", json!({"from": "text", "text": lines.join("\n")}))["doc"].as_u64().unwrap();
+        ok(&mut a, "doc_save", json!({"doc": doc, "path": name}));
+        let reopened = ok(&mut a, "doc_open", json!({"path": name}))["doc"].as_u64().unwrap();
+        let text = page_text(&mut a, reopened).join("\n");
+        for line in lines {
+            assert!(text.lines().any(|l| l.trim() == line), "{line}: {text}");
+            assert_eq!(ok(&mut a, "text_find", json!({"doc": reopened, "query": line}))["count"], 1, "{line}");
+        }
+        // The first line, which is only Thai, is seen.
+        let (width, _, pixels) = a.render_pixels(reopened, 1, 2.0).unwrap();
+        let dark = (144..172).flat_map(|y| (144..400).map(move |x| (x, y))).filter(|(x, y)| pixels[(y * width as usize + x) * 4] < 128);
+        assert!(dark.count() > 50, "{name}");
+    }
+}
+
 /// Thai typed into Fill & Sign text, a text box, a form field, a footer and a watermark (#2354) is
 /// drawn from PdfCraft's Thai face, as Add text draws it: no tool warns of `?`, and after a save
 /// each one's text is found as typed and the page renders. A build without a Thai face refuses

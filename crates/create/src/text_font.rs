@@ -1,7 +1,8 @@
 //! The font a text document is set in: standard Helvetica, or, for text Helvetica can't draw, the
 //! bundled Inter face (`pdfcraft_fonts::document_latin_fonts`), which every build has and which
 //! carries the Latin, Greek and Cyrillic letters WinAnsiEncoding lacks. Text Helvetica draws is
-//! set in Helvetica exactly as before.
+//! set in Helvetica exactly as before. Thai is drawn from the bundled Thai face beside either
+//! ([`crate::thai_text`]).
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 use pdfcraft_fonts::pdf::Metrics;
@@ -44,7 +45,7 @@ pub(crate) fn first_missing(text: &str) -> Option<(usize, char)> {
 /// The refusal for text with `c` on `line`, which neither Helvetica nor the bundled face can draw.
 pub(crate) fn undrawable_message(line: usize, c: char) -> String {
     format!(
-        "neither Helvetica nor the bundled Inter face can draw \"{}\" (U+{:04X}) in the text (line {line}); only Latin, Greek and Cyrillic letters can be written there for now",
+        "neither Helvetica nor the bundled Inter face can draw \"{}\" (U+{:04X}) in the text (line {line}); only Latin, Greek, Thai and Cyrillic letters can be written there for now",
         c.escape_debug(),
         u32::from(c)
     )
@@ -92,11 +93,19 @@ impl TextFont {
         }
     }
 
+    /// The character codes that show `line`, as [`Self::show`] writes them.
+    pub(crate) fn codes(&self, line: &str) -> Result<Vec<u8>, CreateError> {
+        let Some(m) = &self.inter else { return Ok(win_ansi(line)) };
+        m.encode(line).ok_or_else(|| CreateError::Invalid(format!("the bundled Inter face can't draw \"{}\"", line.escape_debug())))
+    }
+
     /// The string operand that shows `line`. Helvetica writes what WinAnsiEncoding can't hold as
     /// `?`, so its callers check first; the bundled face refuses a character it lacks.
     pub(crate) fn show(&self, line: &str) -> Result<Vec<u8>, CreateError> {
-        let Some(m) = &self.inter else { return Ok(literal(&win_ansi(line))) };
-        let codes = m.encode(line).ok_or_else(|| CreateError::Invalid(format!("the bundled Inter face can't draw \"{}\"", line.escape_debug())))?;
+        let codes = self.codes(line)?;
+        if self.inter.is_none() {
+            return Ok(literal(&codes));
+        }
         let mut out = Vec::with_capacity(codes.len().saturating_mul(2).saturating_add(2));
         out.push(b'<');
         for b in codes {

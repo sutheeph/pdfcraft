@@ -23,6 +23,9 @@ image = { version = "0.25", default-features = false }
 thiserror = { workspace = true }
 # Already in the graph through lopdf; used only to read plain-text files (decode_text).
 encoding_rs = "0.8"
+# Already in the graph through pdfcraft-edit, with the same features: Thai word boundaries, for
+# wrapping text files (dictionary data compiled in, no LSTM model).
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(unix)'.dependencies]
 # Already in the graph (pdfcraft-platform, ui-egui); stops a timed-out LibreOffice's whole process

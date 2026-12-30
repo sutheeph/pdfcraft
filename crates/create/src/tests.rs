@@ -270,6 +270,198 @@ fn text_the_bundled_face_cannot_draw_is_refused_or_escaped_as_before() {
     assert_eq!(fonts, [b"Helvetica".to_vec()]);
 }
 
+/// Thai was refused. It is drawn from the bundled Thai face, beside Helvetica or Inter for the
+/// rest, wrapped between words within the margins, on lines its stacked marks don't run into.
+/// A build without a Thai face refuses it, saying what to do.
+#[test]
+fn thai_text_is_drawn_from_the_thai_face_and_wraps_between_words() {
+    let text = "ประเทศไทยเป็นประเทศในเอเชียตะวันออกเฉียงใต้".repeat(8);
+    if pdfcraft_fonts::document_thai_font().is_none() {
+        let err = from_text("t", &text, LETTER, 11.0).unwrap_err();
+        assert!(matches!(&err, CreateError::Invalid(m) if m.contains("CRAFT_FONTS_DIR")), "{err:?}");
+        let (doc, escaped) = from_text_escaped("r", "ก", LETTER, 11.0).unwrap();
+        assert!(escaped == 1 && page_contents(&reopen(&doc)).join("").contains("[U+0E01]"));
+        return;
+    }
+    let mut doc = Document::new_empty();
+    let font = TextFont::helvetica(&mut doc);
+    let width = LETTER.0 - 144.0;
+    let lines = thai_text::wrap(&text, 11.0, width, &font);
+    assert!(lines.len() > 2, "{lines:?}");
+    assert_eq!(lines.concat(), text, "nothing is lost");
+    for l in &lines {
+        assert!(pdfcraft_fonts::shaped_text::thai_width(l, 11.0, |s, size| font.width(s, size)) <= width + 1e-6, "{l}");
+        // Each line starts with a word of the sentence.
+        assert!(["ประเทศ", "ไทย", "เป็น", "ใน", "เอเชีย", "ตะวันออก", "เฉียง", "ใต้"].iter().any(|w| l.starts_with(w)), "{l}");
+    }
+    // Spaces and indentation are kept, and a word wider than the page is still broken.
+    assert_eq!(thai_text::wrap("  ก ข\n\nabc", 11.0, width, &font), ["  ก ข", "", "abc"]);
+    assert!(thai_text::wrap(&"ก".repeat(300), 11.0, width, &font).len() > 1);
+
+    let subtypes = |doc: &Document| -> Vec<Vec<u8>> {
+        doc.scan_objects().filter_map(|(_, o)| o.as_dict().and_then(|d| d.name(b"Subtype").map(<[u8]>::to_vec))).collect()
+    };
+    let doc = reopen(&from_text("ไทย", &format!("{text}\nHello ผู้ใช้\u{c}หน้าสอง"), LETTER, 11.0).unwrap());
+    let contents = page_contents(&doc);
+    assert_eq!(contents.len(), 2);
+    assert!(contents.iter().all(|c| c.contains("/Th") && !c.contains('?')), "{contents:?}");
+    assert!(contents[0].contains("(Hello ) Tj"), "{}", contents[0]);
+    assert_eq!(subtypes(&doc).iter().filter(|s| *s == b"Type3").count(), 1, "one font for every page");
+    for page in pages(&doc) {
+        let res = doc.resolve(page.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+        let fonts = doc.resolve(res.get(b"Font").unwrap()).as_dict().cloned().unwrap();
+        let (_, thai) = fonts.iter().find(|(name, _)| name.starts_with(b"Th")).unwrap();
+        let Object::Ref(font) = thai else { panic!("{thai:?}") };
+        assert!(doc.get(*font).as_dict().is_some(), "the page names the font itself, not a reference to it");
+    }
+    // Beside Cyrillic, the rest is set in Inter; a character no face draws is still refused, with its line.
+    let doc = reopen(&from_text("t", "Привет สวัสดี", LETTER, 11.0).unwrap());
+    let found = subtypes(&doc);
+    assert!(found.iter().any(|s| s == b"Type0") && found.iter().any(|s| s == b"Type3"), "{found:?}");
+    let err = from_text("t", "สวัสดี\nลงชื่อ 签名", LETTER, 11.0).unwrap_err();
+    assert!(matches!(&err, CreateError::Invalid(m) if m.contains("(line 2)") && m.contains("U+7B7E")), "{err:?}");
+    // In a report only that character is escaped.
+    let (doc, escaped) = from_text_escaped("r", "ลงชื่อ 签", LETTER, 11.0).unwrap();
+    let shown = page_contents(&reopen(&doc)).join("");
+    assert!(escaped == 1 && shown.contains("[U+7B7E]") && !shown.contains("[U+0E"), "{shown}");
+}
+
+/// Each run of text a page shows as `(x, y, width, text)`: its font's own widths and `ToUnicode`,
+/// so it checks the file, not the measuring the layout was made with.
+fn shown_runs(doc: &Document, page: &Dict) -> Vec<(f64, f64, f64, String)> {
+    let res = doc.resolve(page.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let fonts = doc.resolve(res.get(b"Font").unwrap()).as_dict().cloned().unwrap();
+    let Object::Stream(s) = &*doc.resolve(page.get(b"Contents").unwrap()) else { panic!("no content stream") };
+    let content = s.decoded().unwrap().to_vec();
+    let (mut metrics, mut size, mut at) = (None, 0.0, (0.0, 0.0));
+    let mut operands: Vec<Vec<u8>> = Vec::new();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        if content[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut token = Vec::new();
+        if content[i] == b'(' {
+            i += 1;
+            while content[i] != b')' {
+                if content[i] == b'\\' {
+                    i += 1;
+                    token.push(match content[i] {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        other => other,
+                    });
+                } else {
+                    token.push(content[i]);
+                }
+                i += 1;
+            }
+            i += 1;
+            operands.push(token);
+            continue;
+        }
+        while i < content.len() && !content[i].is_ascii_whitespace() && content[i] != b'(' {
+            token.push(content[i]);
+            i += 1;
+        }
+        let number = |back: usize| -> f64 { std::str::from_utf8(&operands[operands.len() - back]).unwrap().parse().unwrap() };
+        match token.as_slice() {
+            b"Tf" => {
+                size = number(1);
+                let font = doc.resolve(fonts.get(&operands[operands.len() - 2][1..]).unwrap()).as_dict().cloned().unwrap();
+                metrics = Some(pdfcraft_fonts::pdf::Metrics::from_dict(doc, &font));
+            }
+            b"Tm" => at = (number(2), number(1)),
+            b"Tj" => {
+                let (m, codes) = (metrics.as_ref().unwrap(), operands.last().unwrap());
+                let width = m.codes(codes).iter().map(|(c, _)| m.width(*c)).sum::<f64>() * size;
+                runs.push((at.0, at.1, width, m.decode(codes)));
+            }
+            b"BT" | b"ET" => {}
+            _ => {
+                operands.push(token);
+                continue;
+            }
+        }
+        operands.clear();
+    }
+    runs
+}
+
+/// A page's lines, top to bottom, read from [`shown_runs`]: every run starts where the one before
+/// it ends, from the left margin to no further than the right one.
+fn joined_lines(doc: &Document, page: &Dict, right: f64) -> Vec<String> {
+    let mut lines: Vec<(f64, f64, String)> = Vec::new();
+    for (x, y, width, text) in shown_runs(doc, page) {
+        match lines.last_mut() {
+            Some((line_y, end, line)) if *line_y == y => {
+                assert!((x - *end).abs() < 0.02, "a gap or an overlap of {} before {text:?} after {line:?}", x - *end);
+                *end = x + width;
+                line.push_str(&text);
+            }
+            _ => {
+                assert_eq!(x, 72.0, "{text:?}");
+                lines.push((y, x + width, text));
+            }
+        }
+        let (_, end, line) = lines.last().unwrap();
+        assert!(line.trim_end().is_empty() || *end <= right + 0.02, "{line:?} ends at {end}");
+    }
+    lines.into_iter().map(|(_, _, line)| line).collect()
+}
+
+/// Thai set beside other scripts and numbers, with and without spaces between them: each run is
+/// drawn where the one before it ends, and the text reads back as typed.
+#[test]
+fn thai_beside_other_scripts_joins_without_gaps_or_overlaps() {
+    if pdfcraft_fonts::document_thai_font().is_none() {
+        return;
+    }
+    let western = ["ไฟล์PDFของผู้ใช้", "ราคา1,500บาท", "๑๒๓ABC๔๕๖", "Café น้ำ 5€ (ป้ำ) \\ ที่นี่", "ผู้ใช้: Zoë, อายุ 42 ปี"];
+    let other = ["ไทยПриветไทย", "ภาษา Ελληνικά และ Русский", "ผู้ใช้ Petravić №5", "๑๒๓Жώé๔๕๖"];
+    for lines in [western.to_vec(), other.to_vec(), [western.as_slice(), other.as_slice()].concat()] {
+        let doc = reopen(&from_text("t", &lines.join("\n"), LETTER, 11.0).unwrap());
+        assert_eq!(joined_lines(&doc, &pages(&doc)[0], LETTER.0 - 72.0), lines);
+    }
+}
+
+/// A paragraph of Thai, English and numbers wraps within the margins at any width, only at a space
+/// or beside Thai: never inside an English word or a number, nor between a Thai letter and its marks.
+#[test]
+fn mixed_thai_and_english_wraps_without_cutting_words_or_numbers() {
+    if pdfcraft_fonts::document_thai_font().is_none() {
+        return;
+    }
+    let text = "ผู้ใช้สามารถเปิดไฟล์PDFด้วยโปรแกรม PdfCraft version 2.5 ได้ฟรี ราคาเดิม1,500บาท (ไม่รวมVAT 7%) \
+                ติดต่อ support@example.com หรือโทร 02-123-4567 ภายในวันที่ 31/12/2569 น้ำหนัก 12.75กก. ฯลฯ";
+    let whole = ["PDF", "PdfCraft", "version", "2.5", "1,500", "VAT", "7%", "support@example.com", "31/12/2569", "12.75"];
+    let mut doc = Document::new_empty();
+    let font = TextFont::helvetica(&mut doc);
+    let unspaced = |s: &str| s.replace(' ', "");
+    for width in (120..=470).step_by(7).map(f64::from) {
+        let lines = thai_text::wrap(text, 11.0, width, &font);
+        assert_eq!(unspaced(&lines.concat()), unspaced(text), "nothing is lost at {width}");
+        for word in whole {
+            assert_eq!(lines.iter().filter(|l| l.contains(word)).count(), 1, "{word} at {width}: {lines:?}");
+        }
+        for l in &lines {
+            assert!(pdfcraft_fonts::shaped_text::thai_width(l, 11.0, |s, size| font.width(s, size)) <= width + 1e-6, "{l:?} at {width}");
+            let (first, last) = (l.chars().next().unwrap(), l.chars().next_back().unwrap());
+            assert!(
+                !pdfcraft_fonts::shaped_text::joins_previous(first) && (l.starts_with("ฯลฯ") || !matches!(first, ')' | '%' | 'ฯ')),
+                "{l:?} at {width}"
+            );
+            assert!(!matches!(last, '\u{e40}'..='\u{e44}' | '('), "{l:?} at {width}");
+        }
+    }
+    // On the page, too, in lines that end within the right margin.
+    let doc = reopen(&from_text("t", &[text; 4].join(" "), LETTER, 11.0).unwrap());
+    let lines = joined_lines(&doc, &pages(&doc)[0], LETTER.0 - 72.0);
+    assert!(lines.len() > 4 && unspaced(&lines.concat()) == unspaced(&[text; 4].concat()), "{lines:?}");
+}
+
 fn image_of(doc: &Document, page: usize) -> Dict {
     let p = &pages(doc)[page];
     let res = doc.resolve(p.get(b"Resources").unwrap()).as_dict().cloned().unwrap();

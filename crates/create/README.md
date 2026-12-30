@@ -20,11 +20,13 @@ Layer L4. Create a PDF (Acrobat's Create a PDF tool), execution plan M10.2:
   `from_images`. The largest page side is still capped at 14,400 points;
 - `from_text(text, …)`: plain text set in Helvetica, wrapped and paginated. Text Helvetica
   can't draw is set in the bundled Inter face instead (Latin, Greek and Cyrillic letters), with
-  the same page, margins, wrapping and form feeds; text Inter can't draw either is refused,
+  the same page, margins, wrapping and form feeds. Thai is drawn from the bundled Thai face
+  beside either, wrapped between words and on lines far enough apart for its stacked marks;
+  a build without that face refuses it, saying what to do. Text no face draws is refused,
   naming the line and the character, never set as `?`.
 - `from_text_escaped(text, …)`: the same for reports PdfCraft generates from documents
-  (comment summaries, compare reports): text Inter draws is set in it; otherwise the characters
-  Helvetica can't draw are written as `[U+XXXX]` and the first line says so (`ESCAPED_NOTE`).
+  (comment summaries, compare reports): text `from_text` draws is set the same; otherwise the
+  characters neither Helvetica nor the Thai face can draw are written as `[U+XXXX]` and the first line says so (`ESCAPED_NOTE`).
 
 Every function returns a `pdfcraft_cos::Document`; the caller writes it.
 
